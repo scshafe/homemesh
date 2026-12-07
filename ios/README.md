@@ -74,8 +74,11 @@ device has no LiDAR scanner."; nothing can be scanned from it.
    measurements" fits the model, shows the typical error on readings it has not seen, which wall materials the walks pinned
    down (and the values they moved to), readings that look wrong, good places to measure next, and the planning margin
    before and after; Apply saves it so later plans use it.
-   **Saving**: Save puts the scan straight into the house on the phone. If that fails the rooms stay on the screen. Scans an earlier
-   build left in Files (homemesh, Uploads) are saved into their house the next time the app opens.
+   **Saving**: Save puts the scan straight into the house on the phone. Until then every finished room, its name, the floor and the
+   door labels are kept on the phone as the house's **unsaved scan** (one per house), so a crash, the app being closed, or Back loses
+   nothing: the house screen shows "Unsaved scan" at the top, and opening it puts the rooms back (each earlier session stays its own
+   scan; rooms scanned after that are a further scan). Discard asks first. If Save fails the rooms stay on the screen and in the draft.
+   Scans an earlier build left in Files (homemesh, Uploads) are saved into their house the next time the app opens.
    **Export and import**: a house's menu has "Export to Files…" (one `.homemesh` file, read back and checked), and the houses list can
    import one; nothing is overwritten and the counts are compared.
    **Undo** (top right of a floor's plan) goes back to the plan as it was before the last change; press again to go further

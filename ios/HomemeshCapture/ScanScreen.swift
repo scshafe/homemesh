@@ -10,6 +10,7 @@ struct ScanScreen: View {
     let replacing: RoomItem?   // set when this re-scans a room: it replaces that room's geometry
     let onUploaded: () -> Void
     var staircase: StairPair? = nil   // set when this scan is of a staircase between those floors, not of a room
+    var resume = false                // opened to continue the house's unsaved scan (ScanDrafts), whatever it was made for
     @EnvironmentObject var model: AppModel
     @State private var controller = ScanController()
     @State private var generation = 0
@@ -34,6 +35,11 @@ struct ScanScreen: View {
     @State private var doorLabels: [String: String] = [:]   // by door id (the scan's own identifiers)
     @State private var labellingDoors = false
     @State private var storyPicks: [Int: String] = [:]   // a floor the owner chose for a story of this scan
+    @State private var draftFiles: [String: String] = [:]  // room identifier -> its file in the house's draft
+    @State private var draftCreated: Date?                 // set while this screen's rooms are kept as the house's draft
+    @State private var draftFailed = false
+    @State private var waitingDraft: ScanDraft?            // another unsaved scan of this house, made for a different purpose
+    @State private var confirmingDiscard = false
     @FocusState private var focused: String?
     @Environment(\.dismiss) private var dismiss
 
@@ -79,12 +85,30 @@ struct ScanScreen: View {
             BaroSampler.shared.start()
             suggestFloor()   // at once from what is known here; refined when the earlier rooms arrive
             bind()
+            openDraft()
         }
         .task {
             earlierRooms = (try? await model.client().rooms(house: houseId)) ?? []
             suggestFloor()
         }
-        .onDisappear { controller.shutdown(); controller.detach() }
+        .onDisappear { controller.shutdown(); controller.detach() }   // the rooms stay in the house's draft: nothing is lost by leaving
+        .onChange(of: names) { keepDraft() }
+        .onChange(of: doorLabels) { keepDraft() }
+        .onChange(of: storyPicks) { keepDraft() }
+        .onChange(of: level) { keepDraft() }
+        .onChange(of: stairTo) { keepDraft() }
+        .confirmationDialog("Discard the rooms you scanned?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Discard \(allRooms.count) room\(allRooms.count == 1 ? "" : "s")", role: .destructive) { resetScan(); status = nil }
+        } message: { Text("They are not saved anywhere else.") }
+        .alert("A scan of this house is not saved", isPresented: Binding(get: { waitingDraft != nil }, set: { if !$0 { waitingDraft = nil } }),
+               presenting: waitingDraft) { _ in
+            Button("Discard it", role: .destructive) { ScanDrafts.shared.discard(house: houseId); waitingDraft = nil }
+            Button("Go back to it", role: .cancel) { waitingDraft = nil; dismiss() }
+        } message: { d in
+            Text("\(d.roomCount) room\(d.roomCount == 1 ? "" : "s") scanned \(d.updated.formatted(date: .abbreviated, time: .shortened))"
+                 + (d.stairFrom != nil ? " (a staircase scan)" : d.replacing != nil ? " (a re-scan of a room)" : "")
+                 + " were not saved. Continue it from the house screen (Unsaved scan), or discard it to start this scan.")
+        }
         .suiHaptics(status)
     }
 
@@ -127,7 +151,7 @@ struct ScanScreen: View {
                             }
                         }
                         if !allRooms.isEmpty {
-                            Button("Discard scan", role: .destructive) { resetScan(); status = nil }.disabled(phase != .idle || busy).font(.footnote)
+                            Button("Discard scan", role: .destructive) { confirmingDiscard = true }.disabled(phase != .idle || busy).font(.footnote)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -236,6 +260,7 @@ struct ScanScreen: View {
             status = .success("Room added: name it below.")
             if rooms.count == 1, let old = replacing, names[room.identifier.uuidString] == nil { names[room.identifier.uuidString] = old.name }
             focused = room.identifier.uuidString
+            keepDraft(adding: [room])
         }
         controller.onError = { msg in status = .danger("Scan failed: \(msg)") }
         controller.onSessionLost = { message, salvaged in
@@ -243,6 +268,7 @@ struct ScanScreen: View {
                 rooms.append(salvaged)
                 status = .warning(message + " The room scanned so far was kept: name it below.")
                 focused = salvaged.identifier.uuidString
+                keepDraft(adding: [salvaged])
             } else {
                 status = .warning(message)
             }
@@ -274,7 +300,98 @@ struct ScanScreen: View {
         storyPicks = [:]
         doorLabels = [:]
         names = [:]
+        ScanDrafts.shared.discard(house: houseId)   // saved or discarded: the draft has done its job
+        draftFiles = [:]
+        draftCreated = nil
+        draftFailed = false
         replaceController()
+    }
+
+    /// Writes what is scanned so far to the house's draft (ScanDrafts), so it survives a crash, the app being closed in the background,
+    /// or Back. `added` are rooms just finished: their geometry is written once; names, floors and labels are rewritten as they change.
+    private func keepDraft(adding added: [CapturedRoom] = []) {
+        guard !allRooms.isEmpty else { return }
+        var data: [String: Data] = [:]
+        var unwritten = 0
+        for r in added {
+            let id = r.identifier.uuidString
+            let file = draftFiles[id] ?? ScanDrafts.file(for: id)
+            guard let encoded = try? JSONEncoder().encode(r) else { unwritten += 1; continue }
+            data[file] = encoded
+            draftFiles[id] = file
+        }
+        let groups = earlier + (rooms.isEmpty ? [] : [rooms])
+        let baros = earlierBaro + (rooms.isEmpty ? [] : [baro])
+        var sessions: [ScanDraft.Session] = []
+        for (gi, g) in groups.enumerated() {
+            let kept = g.compactMap { r in draftFiles[r.identifier.uuidString].map { ScanDraft.Room(file: $0, identifier: r.identifier.uuidString) } }
+            if !kept.isEmpty { sessions.append(ScanDraft.Session(rooms: kept, baro: gi < baros.count ? baros[gi] : nil)) }
+        }
+        let now = Date()
+        let created = draftCreated ?? now
+        draftCreated = created
+        let draft = ScanDraft(house: houseId, created: created, updated: now, replacing: replacing?.key, stairFrom: staircase?.from, stairTo: staircase?.to,
+                              level: level, names: names, doorLabels: doorLabels, storyPicks: storyPicks, stairChoice: stairTouched ? stairTo : nil, sessions: sessions)
+        do {
+            try ScanDrafts.shared.save(draft, newRooms: data)
+            if unwritten > 0 { throw ScanDrafts.Failure(message: "a room could not be encoded") }
+            draftFailed = false
+        } catch {
+            Diagnostics.event("draft", ["ok": false, "unwritten": unwritten])
+            if !draftFailed { status = .warning("Not every room could be kept on the phone in case the app closes: save the scan soon.") }
+            draftFailed = true
+        }
+    }
+
+    /// The house's unsaved scan, if any: continued here when this screen is the one it was made in (or was opened to continue it), else
+    /// the owner chooses between going back to it and discarding it. One draft per house, so a new scan never overwrites an old one.
+    private func openDraft() {
+        guard allRooms.isEmpty, draftCreated == nil, let d = ScanDrafts.shared.load(house: houseId) else { return }
+        if resume || d.matches(replacing: replacing?.key, stairFrom: staircase?.from, stairTo: staircase?.to) { restore(d) } else { waitingDraft = d }
+    }
+
+    /// Puts a draft's rooms back on the screen. Each of its sessions stays its own scan (its own frame); the camera starts a new session,
+    /// so rooms scanned now are a further scan, placed by their doors as usual.
+    private func restore(_ d: ScanDraft) {
+        var groups: [[CapturedRoom]] = [], baros: [BaroReading?] = [], files: [String: String] = [:]
+        var restoredNames = d.names
+        var unread = 0
+        let dec = JSONDecoder()
+        for s in d.sessions {
+            var g: [CapturedRoom] = []
+            for r in s.rooms {
+                guard let data = try? ScanDrafts.shared.roomData(house: houseId, r), let room = try? dec.decode(CapturedRoom.self, from: data) else { unread += 1; continue }
+                let id = room.identifier.uuidString
+                if id != r.identifier, let n = d.names[r.identifier] { restoredNames[id] = n }
+                files[id] = r.file
+                g.append(room)
+            }
+            if !g.isEmpty { groups.append(g); baros.append(s.baro) }
+        }
+        let n = groups.reduce(0) { $0 + $1.count }
+        let when = d.updated.formatted(date: .abbreviated, time: .shortened)
+        Diagnostics.event("draft-restored", ["rooms": n, "unread": unread])
+        if n == 0 {
+            ScanDrafts.shared.discard(house: houseId)
+            status = .warning("A scan from \(when) was not saved, and none of its rooms could be read.")
+            return
+        }
+        earlier = groups
+        earlierBaro = baros
+        rooms = []
+        baro = nil
+        names = restoredNames
+        doorLabels = d.doorLabels
+        storyPicks = d.storyPicks
+        if !d.level.isEmpty { level = d.level; levelTouched = true; levelReason = "" }
+        if let c = d.stairChoice { stairTo = c; stairTouched = true }
+        draftFiles = files
+        draftCreated = d.created
+        let counted = "\(n) room\(n == 1 ? "" : "s")"
+        status = unread == 0
+            ? .info("Back: the \(counted) you scanned \(when) and had not saved. Save them, or Discard. Rooms you scan now are a further scan, placed by their doors.")
+            : .warning("Back: \(counted) you scanned \(when) and had not saved; \(unread) could not be read. Save them, or Discard.")
+        keepDraft()   // rewritten without rooms that could not be read
     }
 
     private func replaceController() {
@@ -308,7 +425,7 @@ struct ScanScreen: View {
         controller.start()
     }
 
-    /// The scan goes straight into the house on this phone. If that fails the rooms stay on the screen, so nothing is lost.
+    /// The scan goes straight into the house on this phone. If that fails the rooms stay on the screen and in the draft, so nothing is lost.
     private func saveScan() async {
         busy = true
         defer { busy = false }

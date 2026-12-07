@@ -18,6 +18,8 @@ struct HouseView: View {
     @State private var note: SuiMessage?
     @State private var exported: URL?
     @State private var exportReport: HousePackage.Report?
+    @State private var draft: ScanDraft?          // a scan of this house that was not saved (ScanDrafts)
+    @State private var resumeDraft: ScanDraft?
 
     private var levels: [LevelRef] { model.summary(houseId)?.levels ?? [] }
     private var unplaced: Int { rooms.filter { $0.placed == nil }.count }
@@ -28,6 +30,16 @@ struct HouseView: View {
 
     var body: some View {
         List {
+            if let d = draft {
+                Section {
+                    Button { resumeDraft = d } label: {
+                        SuiRow(symbol: "exclamationmark.arrow.circlepath", title: "Unsaved scan",
+                               detail: "\(d.roomCount) room\(d.roomCount == 1 ? "" : "s") scanned \(d.updated.formatted(date: .abbreviated, time: .shortened)). Open it to name and save it, or discard it.",
+                               chip: (.warning, "not saved"))
+                    }
+                    .foregroundStyle(.primary)
+                }
+            }
             Section {
                 Button { scanLevel = ""; scanning = true } label: {
                     Label("Add room scan", systemImage: "camera.viewfinder").frame(maxWidth: .infinity)
@@ -133,6 +145,12 @@ struct HouseView: View {
         .sheet(item: $askStairs) { c in
             StairFloorsSheet(houseId: houseId, capture: c, levels: levels) { Task { await load() } }.environmentObject(model)
         }
+        .navigationDestination(item: $resumeDraft) { d in
+            // the screen it was made in: the room it re-scans (if that room is still here) or its staircase
+            ScanScreen(houseId: houseId, initialLevel: d.level, replacing: d.replacing.flatMap { k in rooms.first { $0.key == k } },
+                       onUploaded: { Task { await load() } },
+                       staircase: d.stairFrom.flatMap { f in d.stairTo.map { StairPair(from: f, to: $0) } }, resume: true)
+        }
         .navigationDestination(isPresented: $scanning) {
             ScanScreen(houseId: houseId, initialLevel: scanLevel, replacing: nil, onUploaded: { Task { await load() } })
         }
@@ -142,6 +160,7 @@ struct HouseView: View {
                          save: { await model.addLevel(house: houseId, name: $0) })
         }
         .task { await load() }
+        .onAppear { draft = ScanDrafts.shared.load(house: houseId) }   // also on coming back from a scan left unsaved
         .refreshable { await model.refresh(); await load() }
     }
 
@@ -182,6 +201,7 @@ struct HouseView: View {
             let all = try await r
             rooms = all.filter { $0.replaced_by == nil }   // earlier scans of re-scanned rooms stay stored as history
             captures = try await c
+            draft = ScanDrafts.shared.load(house: houseId)
             note = .info("")
         } catch {
             note = .danger("Could not load the rooms: \(error.localizedDescription)")
